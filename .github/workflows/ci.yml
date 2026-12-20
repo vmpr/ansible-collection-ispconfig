@@ -1,0 +1,31 @@
+---
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  ansible-test:
+    # Python 3.9 for the oldest supported ansible-core is not built for newer runner images.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [sanity, units]
+        # The oldest supported ansible-core and the newest one, each with a Python it installs on.
+        ansible:
+          - {core: "ansible-core==2.15.13", python: "3.9"}
+          - {core: "ansible-core", python: "3.13"}
+    defaults:
+      run:
+        working-directory: ansible_collections/vmpr/ispconfig
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ansible_collections/vmpr/ispconfig
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.ansible.python }}
+      - run: pip install "${{ matrix.ansible.core }}"
+      - run: ansible --version
+      - run: ansible-test ${{ matrix.test }} --docker default -v

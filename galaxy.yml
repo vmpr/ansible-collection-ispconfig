@@ -1,0 +1,19 @@
+---
+namespace: vmpr
+name: ispconfig
+version: 0.1.0
+readme: README.md
+authors:
+  - vmpr
+description: Manage ISPConfig objects through the ISPConfig remote JSON API
+license:
+  - GPL-3.0-or-later
+tags:
+  - ispconfig
+  - dns
+  - infrastructure
+repository: https://github.com/vmpr/ansible-collection-ispconfig
+issues: https://github.com/vmpr/ansible-collection-ispconfig/issues
+build_ignore:
+  - .github
+  - tests/output
