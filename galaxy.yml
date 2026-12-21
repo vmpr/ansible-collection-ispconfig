@@ -1,7 +1,7 @@
 ---
 namespace: vmpr
 name: ispconfig
-version: 0.1.0
+version: 0.2.0
 readme: README.md
 authors:
   - vmpr
@@ -11,6 +11,7 @@ license:
 tags:
   - ispconfig
   - dns
+  - web
   - infrastructure
 repository: https://github.com/vmpr/ansible-collection-ispconfig
 issues: https://github.com/vmpr/ansible-collection-ispconfig/issues

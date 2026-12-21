@@ -7,15 +7,17 @@ Ansible modules that manage [ISPConfig](https://www.ispconfig.org/) objects thro
 |---|---|
 | `vmpr.ispconfig.dns_zone` | Creates, changes or deletes a primary DNS zone |
 | `vmpr.ispconfig.dns_record` | Makes the `A` or `NS` records of one name match a list of values |
+| `vmpr.ispconfig.web_domain` | Changes settings of an existing website: status, TLS, PHP, own Apache directives |
 
-Both modules support check mode and diff mode. Written against ISPConfig 3.3. Needs ansible-core 2.15 or newer and
+All modules support check mode and diff mode. Written against ISPConfig 3.3. Needs ansible-core 2.15 or newer and
 no extra Python libraries.
 
 ## ISPConfig side
 
 1. Allow the remote API: `remote_api_allowed=yes` in `/usr/local/ispconfig/security/security_settings.ini`.
-2. Add a remote user under System > Remote Users with the DNS zone functions and the functions of the record types
-   you manage. Limit it to the addresses your Ansible runs come from.
+2. Add a remote user under System > Remote Users with the functions of what you manage: the DNS zone functions and
+   those of the record types, the web domain functions for websites. Limit it to the addresses your Ansible runs
+   come from.
 
 ## Example
 
@@ -55,6 +57,8 @@ no extra Python libraries.
 - ISPConfig signs new zones by default (DNSSEC). `dns_zone` only does that with `dnssec: true`.
 - `dns_record` owns all records of the given name and type: values that are not listed are deleted.
 - Give internationalised domain names in their ASCII form (punycode, `xn--...`).
+- `web_domain` changes websites that exist, it does not create or delete them. A setting that is not given stays.
+- With the redirect to HTTPS on, ISPConfig writes the own Apache directives of a website only into its HTTPS vhost.
 
 ## Licence
 

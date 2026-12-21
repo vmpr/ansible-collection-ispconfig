@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import json
+import re
 
 from ansible.module_utils.common.text.converters import to_native, to_text
 from ansible.module_utils.urls import open_url
@@ -53,9 +54,9 @@ class ISPConfigClient:
         except Exception as exc:
             raise ISPConfigError('%s: %s' % (method, to_native(exc)))
         if not isinstance(answer, dict) or answer.get('code') != 'ok':
-            # The API answers HTTP 200 on errors and names the reason in "message", one "<br />" after each form error.
+            # The API answers HTTP 200 on errors and names the reason in "message", with "<br />" or "<br>" between its parts.
             message = to_native(answer.get('message') if isinstance(answer, dict) else answer)
-            raise ISPConfigError('%s: %s' % (method, ', '.join(part.strip() for part in message.split('<br />') if part.strip())))
+            raise ISPConfigError('%s: %s' % (method, ', '.join(part.strip() for part in re.split('<br ?/?>', message) if part.strip())))
         return answer.get('response')
 
     def call(self, method, **params):

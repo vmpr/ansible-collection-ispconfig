@@ -13,10 +13,14 @@ import re
 import pytest
 
 from ansible_collections.vmpr.ispconfig.plugins.module_utils import ispconfig
-from ansible_collections.vmpr.ispconfig.plugins.modules import dns_record, dns_zone
+from ansible_collections.vmpr.ispconfig.plugins.modules import dns_record, dns_zone, web_domain
 
 ZONE = dict(name='app.example.com', ns='ns1.example.com', mbox='hostmaster.example.com')
 APEX = dict(zone='app.example.com', name='app.example.com')
+SITE = dict(domain_id='51', type='vhost', domain='app.example.com', sys_groupid='2', active='y', ssl='y', ssl_letsencrypt='y',
+            directive_snippets_id='0',
+            rewrite_to_https='n', php='php-fpm', log_retention='10', pm_max_children='7', pm_start_servers='3',
+            pm_min_spare_servers='2', pm_max_spare_servers='4', apache_directives='ProxyPass / http://192.0.2.10/\r\n')
 
 
 class Exit(Exception):
@@ -28,10 +32,10 @@ class Fail(Exception):
 
 
 class FakeAPI:
-    """Stands in for remote/json.php and keeps zones and records the way the ISPConfig database returns them."""
+    """Stands in for remote/json.php and keeps zones, records and websites the way the ISPConfig database returns them."""
 
     def __init__(self):
-        self.zones, self.records, self.owners, self.calls, self.last_id = {}, {}, {}, [], 0
+        self.zones, self.records, self.sites, self.owners, self.calls, self.last_id = {}, {}, {}, {}, [], 0
 
     def open_url(self, url, data=None, **kwargs):
         method, body = url.split('?')[1], json.loads(data)
@@ -58,13 +62,15 @@ class FakeAPI:
     def logout(self):
         return True
 
+    @staticmethod
+    def select(rows, where):
+        # ISPConfig matches a filter value that holds "%" as a pattern (SQL LIKE), any other value as it is, both without case.
+        def hit(stored, value):
+            return re.match('.*'.join(re.escape(part) for part in value.split('%')) + '$', stored, re.I)
+        return [row for row in rows if all(hit(row[key], value) for key, value in where.items())]
+
     def dns_zone_get(self, primary_id):
-        origin = primary_id['origin']
-        if '%' in origin:
-            # ISPConfig matches a filter value that holds "%" as a pattern (SQL LIKE).
-            pattern = re.compile('.*'.join(re.escape(part) for part in origin.split('%')) + '$', re.I)
-            return [zone for zone in self.zones.values() if pattern.match(zone['origin'])]
-        return [zone for zone in self.zones.values() if zone['origin'].lower() == origin.lower()]
+        return self.select(self.zones.values(), primary_id)
 
     def dns_zone_add(self, client_id, params):
         self.last_id += 1
@@ -101,6 +107,21 @@ class FakeAPI:
             self.records[int(primary_id)].update(self.row(params))
         else:
             del self.records[int(primary_id)]
+        return 1
+
+    def sites_web_domain_get(self, primary_id):
+        return self.select(self.sites.values(), primary_id)
+
+    def sites_web_domain_update(self, client_id, primary_id, params):
+        if re.match('Include', params.get('apache_directives', '')):
+            # ISPConfig names the refused lines after the error text.
+            raise LookupError('apache_directive_blocked_error<br>\r\n Include /etc/passwd<br />')
+        # ISPConfig puts its own defaults in place of these fields when an update does not send them.
+        defaults = dict(log_retention=30, pm_max_children=10, pm_start_servers=2, pm_min_spare_servers=1, pm_max_spare_servers=5)
+        self.sites[int(primary_id)].update(self.row(dict(defaults, **params)))
+        if client_id > 0:
+            # ISPConfig hands the website to the client an update is made for.
+            self.sites[int(primary_id)]['sys_groupid'] = 'group of client %d' % client_id
         return 1
 
 
@@ -295,3 +316,66 @@ def test_rejected_first_write_is_no_change(monkeypatch, api):
 def test_api_error_message_reaches_the_user(monkeypatch, api):
     with pytest.raises(Fail, match='login: The login failed'):
         run(monkeypatch, dns_zone, password='wrong', **ZONE)
+
+
+def test_site_settings_follow_the_options(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    # Another kind of row with the same domain is not a website.
+    api.sites[52] = dict(SITE, domain_id='52', type='alias')
+    wanted = dict(name='App.Example.com.', rewrite_to_https=True, php='no',
+                  apache_directives='ProxyPass / http://192.0.2.10:3000/\nRequestHeader set X-Forwarded-Proto "https"\n')
+
+    result = run(monkeypatch, web_domain, check=True, **wanted)
+    assert result['changed'] is True and result['domain_id'] == 51
+    assert result['diff']['before'] == dict(rewrite_to_https='n', php='php-fpm', apache_directives='ProxyPass / http://192.0.2.10/')
+    assert api.sites[51] == SITE and 'sites_web_domain_update' not in api.calls
+
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is True
+    site = api.sites[51]
+    assert (site['rewrite_to_https'], site['php']) == ('y', 'no')
+    assert site['apache_directives'] == 'ProxyPass / http://192.0.2.10:3000/\nRequestHeader set X-Forwarded-Proto "https"'
+    # What is not given stays, also the fields ISPConfig would reset, and so does the owner.
+    assert dict(site, rewrite_to_https='n', php='php-fpm', apache_directives=SITE['apache_directives']) == SITE
+    assert api.sites[52] == dict(SITE, domain_id='52', type='alias') and api.calls[-1] == 'logout'
+
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is False
+    assert api.calls.count('sites_web_domain_update') == 1
+
+    assert run(monkeypatch, web_domain, name='app.example.com', active=False, log_retention=30)['changed'] is True
+    assert (site['active'], site['log_retention'], site['pm_max_children']) == ('n', '30', '7')
+
+
+def test_site_text_from_the_panel_is_no_difference(monkeypatch, api):
+    api.sites[51] = dict(SITE, apache_directives='ProxyPass / http://192.0.2.10/\r\nProxyPreserveHost On\r\n')
+    result = run(monkeypatch, web_domain, name='app.example.com',
+                 apache_directives='ProxyPass / http://192.0.2.10/\nProxyPreserveHost On\n')
+    assert result['changed'] is False and 'sites_web_domain_update' not in api.calls
+
+
+@pytest.mark.parametrize('name, count', [('other.example.com', 0), ('%', 0), ('%.example.com', 0), ('app.example.com', 2)])
+def test_site_must_exist_exactly_once(monkeypatch, api, name, count):
+    api.sites[51] = dict(SITE)
+    if count == 2:
+        api.sites[53] = dict(SITE, domain_id='53')
+    for check in (True, False):
+        with pytest.raises(Fail, match='ISPConfig has %d websites named ' % count):
+            run(monkeypatch, web_domain, check=check, name=name, active=False)
+    assert api.sites[51] == SITE and api.calls[-1] == 'logout'
+
+
+def test_site_directives_refused_by_ispconfig(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    with pytest.raises(Fail, match='sites_web_domain_update: apache_directive_blocked_error, Include /etc/passwd$') as failure:
+        run(monkeypatch, web_domain, name='app.example.com', apache_directives='Include /etc/passwd')
+    assert failure.value.result.get('changed', False) is False
+    assert api.sites[51] == SITE and api.calls[-1] == 'logout'
+
+
+def test_site_with_a_directive_snippet_keeps_its_directives(monkeypatch, api):
+    api.sites[51] = dict(SITE, directive_snippets_id='3')
+    for check in (True, False):
+        with pytest.raises(Fail, match='uses a directive snippet'):
+            run(monkeypatch, web_domain, check=check, name='app.example.com', apache_directives='ProxyPreserveHost On')
+    assert api.sites[51] == dict(SITE, directive_snippets_id='3')
+    # Other settings of such a website can be changed.
+    assert run(monkeypatch, web_domain, name='app.example.com', active=False)['changed'] is True

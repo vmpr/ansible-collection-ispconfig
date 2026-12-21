@@ -18,7 +18,7 @@ options:
   api_username:
     description:
       - Name of an ISPConfig remote user (System > Remote Users).
-      - The user needs the DNS zone functions and the functions of every record type that is managed.
+      - The user needs the functions of what is managed, for DNS the zone functions and those of every record type.
     type: str
     required: true
   api_password:
