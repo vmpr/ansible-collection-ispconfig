@@ -5,3 +5,4 @@ action_groups:
     - dns_zone
     - dns_record
     - web_domain
+    - web_aliasdomain

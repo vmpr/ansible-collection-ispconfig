@@ -13,12 +13,12 @@ import re
 import pytest
 
 from ansible_collections.vmpr.ispconfig.plugins.module_utils import ispconfig
-from ansible_collections.vmpr.ispconfig.plugins.modules import dns_record, dns_zone, web_domain
+from ansible_collections.vmpr.ispconfig.plugins.modules import dns_record, dns_zone, web_aliasdomain, web_domain
 
 ZONE = dict(name='app.example.com', ns='ns1.example.com', mbox='hostmaster.example.com')
 APEX = dict(zone='app.example.com', name='app.example.com')
 SITE = dict(domain_id='51', type='vhost', domain='app.example.com', sys_groupid='2', active='y', ssl='y', ssl_letsencrypt='y',
-            directive_snippets_id='0',
+            server_id='1', directive_snippets_id='0',
             rewrite_to_https='n', php='php-fpm', log_retention='10', pm_max_children='7', pm_start_servers='3',
             pm_min_spare_servers='2', pm_max_spare_servers='4', apache_directives='ProxyPass / http://192.0.2.10/\r\n')
 
@@ -110,7 +110,9 @@ class FakeAPI:
         return 1
 
     def sites_web_domain_get(self, primary_id):
-        return self.select(self.sites.values(), primary_id)
+        # ISPConfig never hands out the statistics password.
+        return [dict((key, value) for key, value in row.items() if key != 'stats_password')
+                for row in self.select(self.sites.values(), primary_id)]
 
     def sites_web_domain_update(self, client_id, primary_id, params):
         if re.match('Include', params.get('apache_directives', '')):
@@ -122,6 +124,31 @@ class FakeAPI:
         if client_id > 0:
             # ISPConfig hands the website to the client an update is made for.
             self.sites[int(primary_id)]['sys_groupid'] = 'group of client %d' % client_id
+        return 1
+
+    def sites_web_aliasdomain_get(self, primary_id):
+        # ISPConfig only returns rows of the type alias, whatever the filter says.
+        return self.select(self.sites.values(), dict(primary_id, type='alias'))
+
+    def sites_web_aliasdomain_add(self, client_id, params):
+        if any(row['domain'] == params['domain'] for row in self.sites.values()):
+            raise LookupError('domain_error_unique<br />\r\n')
+        self.last_id += 1
+        # ISPConfig gives a new record to the administrator when it is not made for a client.
+        self.sites[self.last_id] = self.row(params, domain_id=str(self.last_id), sys_groupid='1')
+        return self.last_id
+
+    def sites_web_aliasdomain_update(self, client_id, primary_id, params):
+        alias = self.sites[int(primary_id)]
+        if alias['type'] != 'alias':
+            raise LookupError('The ID is not the ID of a web domain record of the type alias.')
+        alias.update(self.row(params))
+        # ISPConfig hands an alias domain to the group of its website on every update.
+        alias['sys_groupid'] = self.sites[int(alias['parent_domain_id'])]['sys_groupid']
+        return 1
+
+    def sites_web_aliasdomain_delete(self, primary_id):
+        del self.sites[int(primary_id)]
         return 1
 
 
@@ -379,3 +406,187 @@ def test_site_with_a_directive_snippet_keeps_its_directives(monkeypatch, api):
     assert api.sites[51] == dict(SITE, directive_snippets_id='3')
     # Other settings of such a website can be changed.
     assert run(monkeypatch, web_domain, name='app.example.com', active=False)['changed'] is True
+
+
+# The fields of web_vhost_domain.tform.php in ISPConfig 3.3, and the ones that have no option: they say which website it
+# is (domain, server_id), what kind of record (type, parent_domain_id, vhost_type), or ISPConfig derives them (document_root).
+FORM_FIELDS = set((
+    'server_id ip_address ipv6_address domain type parent_domain_id vhost_type hd_quota traffic_quota cgi ssi suexec '
+    'errordocs subdomain ssl ssl_letsencrypt php server_php_id perl ruby python enable_pagespeed active web_folder '
+    'redirect_type redirect_path seo_redirect rewrite_rules rewrite_to_https ssl_state ssl_locality ssl_organisation '
+    'ssl_organisation_unit ssl_country ssl_domain ssl_key ssl_request ssl_cert ssl_bundle ssl_action stats_password '
+    'stats_type backup_interval backup_copies backup_excludes backup_format_web backup_format_db backup_encrypt '
+    'backup_password document_root system_user system_group allow_override proxy_protocol php_fpm_use_socket '
+    'php_fpm_chroot pm pm_max_children pm_start_servers pm_min_spare_servers pm_max_spare_servers '
+    'pm_process_idle_timeout pm_max_requests disable_symlinknotowner php_open_basedir custom_php_ini apache_directives '
+    'nginx_directives proxy_directives added_date added_by http_port https_port log_retention '
+    'jailkit_chroot_app_sections jailkit_chroot_app_programs delete_unused_jailkit').split())
+NO_OPTION = set(('server_id', 'domain', 'type', 'parent_domain_id', 'vhost_type', 'document_root'))
+# The fields of web_childdomain.tform.php for an alias domain; server_id follows the website.
+ALIAS_FORM_FIELDS = set(('server_id domain type parent_domain_id redirect_type redirect_path ssl_letsencrypt_exclude active '
+                         'subdomain seo_redirect proxy_directives').split())
+
+
+def test_site_has_an_option_for_every_form_field():
+    assert set(web_domain.SETTINGS) == FORM_FIELDS - NO_OPTION
+    assert set(web_aliasdomain.SETTINGS) == ALIAS_FORM_FIELDS - set(('server_id', 'domain', 'type', 'parent_domain_id'))
+
+
+def test_site_every_setting_is_written_the_way_ispconfig_stores_it(monkeypatch, api):
+    wanted, stored = dict(name='app.example.com'), {}
+    for name, kind in web_domain.SETTINGS.items():
+        if isinstance(kind, tuple):
+            wanted[name], stored[name] = True, kind[0]
+        elif isinstance(kind, list):
+            wanted[name], stored[name] = kind[-1], str(kind[-1])
+        elif kind == 'int':
+            wanted[name], stored[name] = 42, '42'
+        else:
+            wanted[name] = 'value of %s  \nsecond line\n' % name
+            # A key or a password is stored as given, any other text without white space at the ends of its lines.
+            stored[name] = wanted[name] if name in web_domain.SECRETS else 'value of %s\nsecond line' % name
+    # ISPConfig holds NULL in fields that were never saved, and a website that is switched off.
+    api.sites[51] = dict(dict.fromkeys(web_domain.SETTINGS), domain_id='51', type='vhost', domain='app.example.com',
+                         directive_snippets_id='0', sys_groupid='2', **dict((key, '1') for key in web_domain.RESET_WHEN_NOT_SENT))
+
+    result = run(monkeypatch, web_domain, **wanted)
+    assert result['changed'] is True
+    assert set(result['diff']['after']) == set(web_domain.SETTINGS) - set(web_domain.SECRETS)
+    assert dict((key, api.sites[51][key]) for key in stored) == stored and api.sites[51]['sys_groupid'] == '2'
+
+    # The statistics password can not be read back, every other setting is the same on the second run.
+    del wanted['stats_password']
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is False
+    result = run(monkeypatch, web_domain, check=True, name='app.example.com', stats_password='secret words')
+    assert result['changed'] is True and result['diff'] == dict(before={}, after={})
+
+
+def test_site_empty_value_matches_a_field_that_was_never_saved(monkeypatch, api):
+    api.sites[51] = dict(SITE, seo_redirect=None, redirect_type=None, subdomain='none', errordocs='0', ssl_key=None)
+    result = run(monkeypatch, web_domain, name='app.example.com', seo_redirect='', redirect_type='', subdomain='none',
+                 errordocs=False, ssl_key='')
+    assert result['changed'] is False and 'sites_web_domain_update' not in api.calls
+
+    result = run(monkeypatch, web_domain, name='app.example.com', subdomain='www', seo_redirect='www_to_non_www', errordocs=True)
+    assert result['diff'] == dict(before=dict(subdomain='none', seo_redirect='', errordocs='0'),
+                                  after=dict(subdomain='www', seo_redirect='www_to_non_www', errordocs='1'))
+    assert api.sites[51]['errordocs'] == '1' and api.sites[51]['pm_max_children'] == '7'
+
+
+def test_site_secrets_are_sent_and_compared_as_given(monkeypatch, api):
+    api.sites[51] = dict(SITE, backup_password='words', ssl_key='key\r\n')
+    assert run(monkeypatch, web_domain, name='app.example.com', backup_password='words', ssl_key='key\r\n')['changed'] is False
+
+    result = run(monkeypatch, web_domain, name='app.example.com', backup_password=' words ', ssl_key='key\n')
+    assert result['changed'] is True and result['diff'] == dict(before={}, after={})
+    assert (api.sites[51]['backup_password'], api.sites[51]['ssl_key']) == (' words ', 'key\n')
+    assert run(monkeypatch, web_domain, name='app.example.com', backup_password=' words ', ssl_key='key\n')['changed'] is False
+
+
+def test_database_error_is_reported_without_its_statement(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+
+    def database_error(**call):
+        # ISPConfig puts the statement with every field of the record behind the error text of the database.
+        raise LookupError("Data too long for column 'redirect_path' at row 1 UPDATE `web_domain` SET `redirect_path` = 'x', "
+                          "`ssl_key` = 'stored private key', `backup_password` = 'stored words' WHERE domain_id = 51")
+
+    monkeypatch.setattr(api, 'sites_web_domain_update', database_error)
+    with pytest.raises(Fail, match='^sites_web_domain_update: ISPConfig reports a database error') as failure:
+        run(monkeypatch, web_domain, name='app.example.com', redirect_path='x')
+    assert not re.search('stored|ssl_key|redirect_path', str(failure.value.result))
+
+
+ALIAS = dict(name='Example.org.', website='app.example.com')
+
+
+def test_alias_create_change_move_delete(monkeypatch, api):
+    api.sites[51] = dict(SITE, server_id='3')
+    api.sites[52] = dict(SITE, domain_id='52', domain='other.example.com', sys_groupid='7', server_id='3')
+    api.last_id = 60
+
+    assert run(monkeypatch, web_aliasdomain, check=True, **ALIAS)['changed'] is True
+    assert sorted(api.sites) == [51, 52]
+
+    result = run(monkeypatch, web_aliasdomain, redirect_type='R=301,L', seo_redirect='*_to_www_domain_tld', **ALIAS)
+    assert result['changed'] is True and result['domain_id'] == 61
+    # A new alias domain gets the defaults of the form for what is not given, and the group of its website.
+    assert api.sites[61] == dict(domain_id='61', type='alias', domain='example.org', server_id='3', parent_domain_id='51',
+                                 sys_groupid='2', redirect_type='R=301,L', redirect_path='', subdomain='www',
+                                 seo_redirect='*_to_www_domain_tld', ssl_letsencrypt_exclude='n', active='y', proxy_directives='')
+    assert run(monkeypatch, web_aliasdomain, redirect_type='R=301,L', seo_redirect='*_to_www_domain_tld', **ALIAS)['changed'] is False
+    # What is not given stays.
+    assert run(monkeypatch, web_aliasdomain, **ALIAS)['changed'] is False
+
+    result = run(monkeypatch, web_aliasdomain, subdomain='none', active=False, ssl_letsencrypt_exclude=True, **ALIAS)
+    assert result['diff'] == dict(before=dict(subdomain='www', active='y', ssl_letsencrypt_exclude='n', parent_domain_id='51'),
+                                  after=dict(subdomain='none', active='n', ssl_letsencrypt_exclude='y', parent_domain_id='51'))
+    assert (api.sites[61]['subdomain'], api.sites[61]['active'], api.sites[61]['redirect_type']) == ('none', 'n', 'R=301,L')
+
+    assert run(monkeypatch, web_aliasdomain, name='example.org', website='other.example.com')['changed'] is True
+    assert (api.sites[61]['parent_domain_id'], api.sites[61]['sys_groupid']) == ('52', '7')
+
+    assert run(monkeypatch, web_aliasdomain, check=True, name='example.org', state='absent')['changed'] is True
+    assert run(monkeypatch, web_aliasdomain, name='example.org', state='absent')['changed'] is True
+    assert sorted(api.sites) == [51, 52] and api.calls[-1] == 'logout'
+    assert run(monkeypatch, web_aliasdomain, name='example.org', state='absent')['changed'] is False
+
+
+def test_alias_left_with_the_administrator_is_handed_to_its_website(monkeypatch, api):
+    api.sites[51], api.last_id = dict(SITE), 60
+    update = api.sites_web_aliasdomain_update
+
+    def no_answer(**call):
+        raise LookupError('no answer')
+
+    monkeypatch.setattr(api, 'sites_web_aliasdomain_update', no_answer)
+    with pytest.raises(Fail, match='sites_web_aliasdomain_update: no answer$') as failure:
+        run(monkeypatch, web_aliasdomain, **ALIAS)
+    assert failure.value.result['changed'] is True and failure.value.result['domain_id'] == 61
+    assert api.sites[61]['sys_groupid'] == '1'
+
+    sent = []
+
+    def recorded(**call):
+        sent.append(call['params'])
+        return update(**call)
+
+    monkeypatch.setattr(api, 'sites_web_aliasdomain_update', recorded)
+    result = run(monkeypatch, web_aliasdomain, check=True, **ALIAS)
+    assert result['changed'] is True and api.sites[61]['sys_groupid'] == '1'
+    result = run(monkeypatch, web_aliasdomain, **ALIAS)
+    assert result['diff'] == dict(before=dict(parent_domain_id='51', sys_groupid='1'),
+                                  after=dict(parent_domain_id='51', sys_groupid='2'))
+    # The group is no field of the form: the update itself makes ISPConfig set it.
+    assert api.sites[61]['sys_groupid'] == '2' and sent == [dict(parent_domain_id='51')]
+    assert run(monkeypatch, web_aliasdomain, **ALIAS)['changed'] is False
+
+
+def test_alias_is_not_moved_to_another_server(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    api.sites[52] = dict(SITE, domain_id='52', domain='other.example.com', server_id='2')
+    run(monkeypatch, web_aliasdomain, **ALIAS)
+    alias = dict(api.sites[1])
+    for check in (True, False):
+        with pytest.raises(Fail, match='Alias domain example.org is on another server than website other.example.com') as failure:
+            run(monkeypatch, web_aliasdomain, check=check, name='example.org', website='other.example.com')
+        assert failure.value.result['changed'] is False
+    assert api.sites[1] == alias
+
+
+def test_alias_never_touches_a_website(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    # The name of a website is no alias domain: nothing to delete, and ISPConfig refuses a second record of that name.
+    assert run(monkeypatch, web_aliasdomain, name='app.example.com', state='absent')['changed'] is False
+    assert run(monkeypatch, web_aliasdomain, name='%', state='absent')['changed'] is False
+    with pytest.raises(Fail, match='sites_web_aliasdomain_add: domain_error_unique$') as failure:
+        run(monkeypatch, web_aliasdomain, name='app.example.com', website='app.example.com')
+    assert failure.value.result['changed'] is False
+    assert api.sites == {51: SITE} and api.calls[-1] == 'logout'
+
+
+def test_alias_needs_its_website(monkeypatch, api):
+    for check in (True, False):
+        with pytest.raises(Fail, match='ISPConfig has 0 websites named app.example.com'):
+            run(monkeypatch, web_aliasdomain, check=check, **ALIAS)
+    assert api.sites == {}
