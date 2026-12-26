@@ -29,3 +29,46 @@ jobs:
       - run: pip install "${{ matrix.ansible.core }}"
       - run: ansible --version
       - run: ansible-test ${{ matrix.test }} --docker default -v
+
+  publish:
+    # Version tags only, after the tests: uploads the collection to Ansible Galaxy and creates the GitHub release
+    # from the same file.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: ansible-test
+    runs-on: ubuntu-24.04
+    # An import that hangs on the Galaxy side ends the job instead of waiting for hours.
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ansible-core
+      - name: Tag, galaxy.yml and CHANGELOG.md name the same version
+        run: |
+          version="$(python -c 'import yaml; print(yaml.safe_load(open("galaxy.yml"))["version"])')"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+          awk -v head="## ${version}" '$0 == head {on = 1; next} /^## / {on = 0} on' CHANGELOG.md \
+            > "${RUNNER_TEMP}/notes.md"
+          grep -q '[^[:space:]]' "${RUNNER_TEMP}/notes.md"
+      - name: The version is not on Ansible Galaxy yet
+        # A second upload of a version replaces the published file, so a re-run stops here.
+        run: |
+          index="https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index"
+          code="$(curl -sS -o /dev/null -w '%{http_code}' "${index}/vmpr/ispconfig/versions/${GITHUB_REF_NAME#v}/")"
+          test "${code}" = 404
+      - run: ansible-galaxy collection build --output-path "${RUNNER_TEMP}/dist"
+      - name: Upload to Ansible Galaxy
+        env:
+          ANSIBLE_GALAXY_SERVER_LIST: release
+          ANSIBLE_GALAXY_SERVER_RELEASE_URL: https://galaxy.ansible.com/
+          ANSIBLE_GALAXY_SERVER_RELEASE_TOKEN: ${{ secrets.GALAXY_API_KEY }}
+        run: ansible-galaxy collection publish "${RUNNER_TEMP}"/dist/*.tar.gz
+      - name: GitHub release with the same file
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${GITHUB_REF_NAME}" "${RUNNER_TEMP}"/dist/*.tar.gz
+          --verify-tag --title "${GITHUB_REF_NAME}" --notes-file "${RUNNER_TEMP}/notes.md"

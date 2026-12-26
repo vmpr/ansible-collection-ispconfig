@@ -15,6 +15,12 @@ Ansible modules that manage [ISPConfig](https://www.ispconfig.org/) objects thro
 All modules support check mode and diff mode. Written against ISPConfig 3.3. Needs ansible-core 2.15 or newer and
 no extra Python libraries.
 
+## Installation
+
+```
+ansible-galaxy collection install vmpr.ispconfig
+```
+
 ## ISPConfig side
 
 1. Allow the remote API: `remote_api_allowed=yes` in `/usr/local/ispconfig/security/security_settings.ini`.
@@ -72,6 +78,11 @@ no extra Python libraries.
 - A change of the auto subdomain or a new alias domain makes ISPConfig get a new Let's Encrypt certificate. When
   Let's Encrypt refuses it, ISPConfig switches Let's Encrypt off for the website and the next run reports that.
 - With the redirect to HTTPS on, ISPConfig writes the own Apache directives of a website only into its HTTPS vhost.
+
+## Releasing
+
+Set the new version in `galaxy.yml`, add its section to `CHANGELOG.md`, commit, then push the tag `v<version>`. The CI
+run of the tag tests the collection, uploads it to Ansible Galaxy and creates the GitHub release from the same file.
 
 ## Licence
 
