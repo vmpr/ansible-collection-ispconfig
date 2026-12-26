@@ -13,7 +13,8 @@ import re
 import pytest
 
 from ansible_collections.vmpr.ispconfig.plugins.module_utils import ispconfig
-from ansible_collections.vmpr.ispconfig.plugins.modules import dns_record, dns_zone, web_aliasdomain, web_domain
+from ansible_collections.vmpr.ispconfig.plugins.modules import (
+    dns_record, dns_zone, web_aliasdomain, web_database, web_database_user, web_domain)
 
 ZONE = dict(name='app.example.com', ns='ns1.example.com', mbox='hostmaster.example.com')
 APEX = dict(zone='app.example.com', name='app.example.com')
@@ -21,6 +22,9 @@ SITE = dict(domain_id='51', type='vhost', domain='app.example.com', sys_groupid=
             server_id='1', directive_snippets_id='0',
             rewrite_to_https='n', php='php-fpm', log_retention='10', pm_max_children='7', pm_start_servers='3',
             pm_min_spare_servers='2', pm_max_spare_servers='4', apache_directives='ProxyPass / http://192.0.2.10/\r\n')
+
+
+WARNINGS = []
 
 
 class Exit(Exception):
@@ -36,10 +40,15 @@ class FakeAPI:
 
     def __init__(self):
         self.zones, self.records, self.sites, self.owners, self.calls, self.last_id = {}, {}, {}, {}, [], 0
+        self.databases, self.database_users, self.backups, self.pending, self.requests = {}, {}, {}, set(), []
+        # ISPConfig deletes the backups it was asked to delete in its next server run: here once the list was read
+        # this many times after the order.
+        self.server_run_after, self.reads = 1, 0
 
     def open_url(self, url, data=None, **kwargs):
         method, body = url.split('?')[1], json.loads(data)
         self.calls.append(method)
+        self.requests.append((method, body))
         try:
             if method != 'login' and body.pop('session_id') != 'session-1':
                 raise LookupError('No valid session.')
@@ -126,6 +135,76 @@ class FakeAPI:
             self.sites[int(primary_id)]['sys_groupid'] = 'group of client %d' % client_id
         return 1
 
+    def sites_web_domain_add(self, client_id, params, readonly=None):
+        if any(row['domain'] == params['domain'] for row in self.sites.values()):
+            raise LookupError('domain_error_unique<br />\r\n')
+        if params.get('ssl') == 'y' and params.get('ssl_letsencrypt') == 'y':
+            raise LookupError("A website that does not exist yet can not get a Let's Encrypt certificate.")
+        # The API fills in nothing: an empty or missing value of these fields is refused.
+        for key in ('server_id', 'hd_quota', 'traffic_quota', 'allow_override', 'pm_process_idle_timeout', 'pm_max_requests',
+                    'http_port', 'https_port'):
+            value = str(params.get(key, ''))
+            if value == '' or (value == '0' and key in ('server_id', 'http_port', 'https_port')):
+                raise LookupError('%s_error_empty<br />\r\n' % key)
+        # A value of a select field has to be one of its choices: an empty country is none, nor is an empty address.
+        choices = dict(((key, kind) for key, kind in web_domain.SETTINGS.items() if isinstance(kind, list)),
+                       type=['vhost'], vhost_type=['name', 'ip'], ip_address=['*'], ssl_country=['DE', 'AU'], parent_domain_id=[0])
+        for key, kind in choices.items():
+            if key in params and str(params[key]) not in [str(choice) for choice in kind]:
+                raise LookupError('err_invalid_option %s<br />\r\n' % key)
+        self.last_id += 1
+        # ISPConfig stores an empty string for a field that is not sent and derives the Linux user and the folder.
+        row = dict(dict.fromkeys(web_domain.SETTINGS, ''), directive_snippets_id='0', **self.row(params))
+        row.update(domain_id=str(self.last_id), system_user='web%d' % self.last_id, system_group='client%d' % client_id,
+                   sys_groupid='group of client %d' % client_id if client_id > 0 else '1')
+        self.sites[self.last_id] = row
+        return self.last_id
+
+    def sites_web_domain_delete(self, primary_id):
+        del self.sites[int(primary_id)]
+        for database in self.databases.values():
+            if database['parent_domain_id'] == str(primary_id):
+                # ISPConfig keeps the databases of a deleted website and leaves them without one.
+                database['parent_domain_id'] = '0'
+        # The records of the backups go with the website, their files stay and can not be deleted through ISPConfig then.
+        self.orphaned_files = [key for key, backup in self.backups.items() if backup['parent_domain_id'] == str(primary_id)]
+        self.backups = dict((key, backup) for key, backup in self.backups.items() if key not in self.orphaned_files)
+        return 1
+
+    def sites_web_domain_backup_list(self, site_id=None):
+        if self.pending:
+            self.reads += 1
+            if self.reads >= self.server_run_after:
+                self.backups = dict((key, backup) for key, backup in self.backups.items() if key not in self.pending)
+                self.pending, self.reads = set(), 0
+        return [backup for backup in self.backups.values() if site_id is None or backup['parent_domain_id'] == str(site_id)]
+
+    def sites_web_domain_backup(self, primary_id, action_type):
+        assert action_type == 'backup_delete' and int(primary_id) in self.backups
+        if int(primary_id) in self.pending:
+            raise LookupError('There is already a pending backup_delete action')
+        self.pending.add(int(primary_id))
+        return True
+
+    def sites_database_get(self, primary_id):
+        return self.select(self.databases.values(), primary_id)
+
+    def sites_database_delete(self, primary_id):
+        del self.databases[int(primary_id)]
+        return 1
+
+    def sites_database_user_get(self, primary_id):
+        return self.select(self.database_users.values(), primary_id)
+
+    def sites_database_user_delete(self, primary_id):
+        del self.database_users[int(primary_id)]
+        for database in self.databases.values():
+            for column in ('database_user_id', 'database_ro_user_id'):
+                if database[column] == str(primary_id):
+                    # The API deletes a user that is in use and leaves its databases without one.
+                    database[column] = None
+        return 1
+
     def sites_web_aliasdomain_get(self, primary_id):
         # ISPConfig only returns rows of the type alias, whatever the filter says.
         return self.select(self.sites.values(), dict(primary_id, type='alias'))
@@ -169,6 +248,9 @@ def run(monkeypatch, module, check=False, password='secret', **args):
             self.params.update(api_url='https://panel.example.com:8080/remote/json.php',
                                api_username='ansible', api_password=password, **args)
 
+        def warn(self, warning):
+            WARNINGS.append(warning)
+
         def exit_json(self, **result):
             raise Exit(result)
 
@@ -177,6 +259,7 @@ def run(monkeypatch, module, check=False, password='secret', **args):
             error.result = result
             raise error
 
+    del WARNINGS[:]
     monkeypatch.setattr(module, 'AnsibleModule', FakeModule)
     with pytest.raises(Exit) as result:
         module.main()
@@ -385,9 +468,11 @@ def test_site_must_exist_exactly_once(monkeypatch, api, name, count):
     if count == 2:
         api.sites[53] = dict(SITE, domain_id='53')
     for check in (True, False):
-        with pytest.raises(Fail, match='ISPConfig has %d websites named ' % count):
+        # A website that does not exist is never created without a client, so a mistyped name stays an error.
+        with pytest.raises(Fail, match='ISPConfig has 2 websites named ' if count else 'ISPConfig has no website named '):
             run(monkeypatch, web_domain, check=check, name=name, active=False)
-    assert api.sites[51] == SITE and api.calls[-1] == 'logout'
+    assert api.sites == ({51: SITE, 53: dict(SITE, domain_id='53')} if count == 2 else {51: SITE}) and api.calls[-1] == 'logout'
+    assert 'sites_web_domain_add' not in api.calls
 
 
 def test_site_directives_refused_by_ispconfig(monkeypatch, api):
@@ -497,6 +582,206 @@ def test_database_error_is_reported_without_its_statement(monkeypatch, api):
     assert not re.search('stored|ssl_key|redirect_path', str(failure.value.result))
 
 
+def test_site_create_defaults_are_values_ispconfig_stores():
+    assert set(web_domain.CREATE_DEFAULTS) | set(web_domain.NO_CREATE_DEFAULT) == set(web_domain.SETTINGS)
+    assert not set(web_domain.CREATE_DEFAULTS) & set(web_domain.NO_CREATE_DEFAULT)
+    for name, value in web_domain.CREATE_DEFAULTS.items():
+        kind = web_domain.SETTINGS[name]
+        if isinstance(kind, tuple):
+            assert value in (True, False), name
+        elif isinstance(kind, list):
+            assert value in kind, name
+        else:
+            assert isinstance(value, int if kind == 'int' else str) and not isinstance(value, bool), name
+    # ISPConfig refuses a new website without these.
+    for name in ('hd_quota', 'traffic_quota', 'allow_override', 'pm_process_idle_timeout', 'pm_max_requests'):
+        assert web_domain.CREATE_DEFAULTS[name] != ''
+    assert web_domain.CREATE_DEFAULTS['http_port'] > 0 and web_domain.CREATE_DEFAULTS['https_port'] > 0
+    # Which PHP modes a server allows is its own setting, off is the one that is not refused.
+    assert web_domain.CREATE_DEFAULTS['php'] == 'no'
+
+
+def test_site_is_created_for_a_client(monkeypatch, api):
+    wanted = dict(name='New.Example.com.', client_id=3, php='no', subdomain='none', log_retention=10,
+                  apache_directives='ProxyPass / http://192.0.2.10:3000/\n')
+
+    result = run(monkeypatch, web_domain, check=True, **wanted)
+    assert result['changed'] is True and 'domain_id' not in result and api.sites == {}
+    assert result['diff']['before'] == {} and result['diff']['after']['domain'] == 'new.example.com'
+    assert 'sites_web_domain_add' not in api.calls
+
+    result = run(monkeypatch, web_domain, **wanted)
+    site = api.sites[result['domain_id']]
+    assert result['changed'] is True and api.calls.count('sites_web_domain_add') == 1
+    assert (site['domain'], site['type'], site['parent_domain_id'], site['vhost_type'], site['server_id']) == \
+        ('new.example.com', 'vhost', '0', 'name', '1')
+    assert (site['php'], site['subdomain'], site['log_retention'], site['active']) == ('no', 'none', '10', 'y')
+    assert site['apache_directives'] == 'ProxyPass / http://192.0.2.10:3000/'
+    # What is not given is the default of the form in the way ISPConfig stores it, nothing is left to the API.
+    assert (site['hd_quota'], site['suexec'], site['errordocs'], site['ssl'], site['backup_interval'], site['http_port']) == \
+        ('-1', 'y', '0', 'n', 'none', '80')
+    assert (site['proxy_protocol'], site['ip_address'], site['pm_max_children']) == ('n', '*', '10')
+    assert site['sys_groupid'] == 'group of client 3' and site['added_by'] == 'ansible' and re.match(r'\d{4}-\d\d-\d\d$', site['added_date'])
+    sent = [body for method, body in api.requests if method == 'sites_web_domain_add'][0]
+    assert sent['client_id'] == 3 and not set(sent['params']) & set(web_domain.NO_CREATE_DEFAULT) - set(('added_date', 'added_by'))
+    assert set(sent['params']) == (set(web_domain.SETTINGS) - set(web_domain.NO_CREATE_DEFAULT)) | set(
+        ('added_date', 'added_by', 'domain', 'type', 'parent_domain_id', 'vhost_type', 'server_id'))
+
+    # The second run finds the website and has nothing to do, and the create options are not compared.
+    wanted.update(client_id=0, server_id=2)
+    result = run(monkeypatch, web_domain, **wanted)
+    assert result['changed'] is False and api.calls.count('sites_web_domain_add') == 1
+    assert site['sys_groupid'] == 'group of client 3' and site['server_id'] == '1'
+    assert 'sites_web_domain_update' not in api.calls
+
+
+def test_site_create_with_lets_encrypt_takes_two_steps(monkeypatch, api):
+    wanted = dict(name='shop.example.com', client_id=0, server_id=2, php='no', ssl=True, ssl_letsencrypt=True,
+                  rewrite_to_https=True, log_retention=10, pm_max_children=7, ssl_country='DE', backup_password='words')
+    result = run(monkeypatch, web_domain, **wanted)
+    site = api.sites[result['domain_id']]
+    methods = [method for method in api.calls if method.startswith('sites_web_domain_') and method != 'sites_web_domain_get']
+    assert methods == ['sites_web_domain_add', 'sites_web_domain_update']
+    assert (site['ssl'], site['ssl_letsencrypt'], site['rewrite_to_https'], site['server_id']) == ('y', 'y', 'y', '2')
+    # The update keeps what ISPConfig would reset, and the owner.
+    assert (site['log_retention'], site['pm_max_children'], site['pm_start_servers'], site['sys_groupid']) == ('10', '7', '2', '1')
+    assert (site['ssl_country'], site['backup_password']) == ('DE', 'words') and 'backup_password' not in result['diff']['after']
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is False and len(api.sites) == 1
+
+    # A website whose second step failed is stored: the failure reports the change, the next run switches both on.
+    def no_answer(**call):
+        raise LookupError('no answer')
+
+    wanted['name'] = 'second.example.com'
+    update = api.sites_web_domain_update
+    monkeypatch.setattr(api, 'sites_web_domain_update', no_answer)
+    with pytest.raises(Fail, match='sites_web_domain_update: no answer') as failure:
+        run(monkeypatch, web_domain, **wanted)
+    second = api.sites[failure.value.result['domain_id']]
+    assert failure.value.result['changed'] is True and (second['ssl'], second['ssl_letsencrypt']) == ('n', 'n')
+    monkeypatch.setattr(api, 'sites_web_domain_update', update)
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is True
+    assert (second['ssl'], second['ssl_letsencrypt'], second['log_retention']) == ('y', 'y', '10')
+
+
+def test_site_create_refused_by_ispconfig_is_no_change(monkeypatch, api):
+    api.sites[52] = dict(SITE, domain_id='52', type='alias', domain='taken.example.com')
+    with pytest.raises(Fail, match='sites_web_domain_add: domain_error_unique$') as failure:
+        run(monkeypatch, web_domain, name='taken.example.com', client_id=1)
+    assert failure.value.result['changed'] is False and 'domain_id' not in failure.value.result and len(api.sites) == 1
+    with pytest.raises(Fail, match='sites_web_domain_add: err_invalid_option ssl_country$'):
+        run(monkeypatch, web_domain, name='new.example.com', client_id=1, ssl_country='')
+
+
+def backup(backup_id, site):
+    return dict(backup_id=str(backup_id), parent_domain_id=str(site), backup_type='web', filename='web%s.tar.gz' % backup_id)
+
+
+def test_site_absent_deletes_backups_first(monkeypatch, api):
+    monkeypatch.setattr(web_domain.time, 'sleep', lambda seconds: None)
+    api.sites[51], api.sites[61] = dict(SITE), dict(SITE, domain_id='61', domain='other.example.com')
+    api.backups = {7: backup(7, 51), 8: backup(8, 51), 9: backup(9, 61)}
+    api.server_run_after = 3
+    assert run(monkeypatch, web_domain, name='gone.example.com', state='absent', delete_backups=True)['changed'] is False
+
+    result = run(monkeypatch, web_domain, check=True, name='App.Example.com.', state='absent', delete_backups=True)
+    assert result['changed'] is True and result['diff'] == dict(before=dict(domain='app.example.com', backups=2), after={})
+    assert set(api.sites) == set((51, 61)) and not api.pending and not WARNINGS
+
+    # A deletion that an earlier run has ordered and ISPConfig has not done yet is not ordered again.
+    api.pending.add(7)
+    result = run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True)
+    assert result['changed'] is True and result['domain_id'] == 51
+    assert set(api.sites) == set((61,)) and api.backups == {9: backup(9, 61)} and api.orphaned_files == []
+    order = [method for method in api.calls if method in ('sites_web_domain_backup', 'sites_web_domain_delete')]
+    assert order[-3:] == ['sites_web_domain_backup', 'sites_web_domain_backup', 'sites_web_domain_delete']
+    assert run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True)['changed'] is False
+
+
+def test_site_absent_keeps_the_website_while_backups_are_left(monkeypatch, api):
+    clock = [0]
+    monkeypatch.setattr(web_domain.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(web_domain.time, 'sleep', lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    api.sites[51], api.backups, api.server_run_after = dict(SITE), {7: backup(7, 51)}, 1000
+    for check in (True, False):
+        with pytest.raises(Fail, match='has 1 backups') as failure:
+            run(monkeypatch, web_domain, check=check, name='app.example.com', state='absent')
+        assert failure.value.result['changed'] is False and not api.pending
+
+    with pytest.raises(Fail, match='1 of 1 backups of website app.example.com are still there after 60 seconds') as failure:
+        run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True, wait_timeout=60)
+    # The order is given, the website stays.
+    assert failure.value.result['changed'] is True and failure.value.result['domain_id'] == 51
+    assert api.sites == {51: SITE} and api.pending == set((7,)) and 'sites_web_domain_delete' not in api.calls
+    assert clock[0] == 60 and api.calls[-1] == 'logout'
+
+    api.server_run_after = 1
+    assert run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True)['changed'] is True
+    assert api.sites == {} and api.backups == {}
+
+
+def test_site_absent_never_leaves_a_database_without_its_website(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    api.databases = {4: dict(database_id='4', database_name='c3shop', parent_domain_id='51', database_user_id='6',
+                             database_ro_user_id='0'),
+                     5: dict(database_id='5', database_name='c3other', parent_domain_id='510', database_user_id='7',
+                             database_ro_user_id='6')}
+    api.database_users = {6: dict(database_user_id='6', database_user='c3shop'), 7: dict(database_user_id='7', database_user='c3other')}
+    databases, users = dict(api.databases), dict(api.database_users)
+
+    with pytest.raises(Fail, match='Website app.example.com still has the databases c3shop, delete them first.$'):
+        run(monkeypatch, web_domain, name='app.example.com', state='absent')
+    with pytest.raises(Fail, match='Database user c3shop is still used by the databases c3other, c3shop, delete them first.$'):
+        run(monkeypatch, web_database_user, name='c3shop', state='absent')
+    assert (api.sites, api.databases, api.database_users) == ({51: SITE}, databases, users)
+
+    # In check mode the three tasks of a removal run through, although none of them deletes anything.
+    assert run(monkeypatch, web_database, check=True, name='c3shop', state='absent')['changed'] is True
+    assert run(monkeypatch, web_database_user, check=True, name='c3shop', state='absent')['changed'] is True
+    assert len(WARNINGS) == 1 and 'still used by the databases c3other, c3shop' in WARNINGS[0]
+    assert run(monkeypatch, web_domain, check=True, name='app.example.com', state='absent')['changed'] is True
+    assert len(WARNINGS) == 1 and 'still has the databases c3shop' in WARNINGS[0]
+    assert (api.sites, api.databases, api.database_users) == ({51: SITE}, databases, users)
+
+    result = run(monkeypatch, web_database, name='c3shop', state='absent')
+    assert result['changed'] is True and result['database_id'] == 4 and set(api.databases) == set((5,))
+    # The user is still the read-only user of another database.
+    with pytest.raises(Fail, match='still used by the databases c3other, delete them first.$'):
+        run(monkeypatch, web_database_user, name='c3shop', state='absent')
+    api.databases[5]['database_ro_user_id'] = '0'
+    result = run(monkeypatch, web_database_user, name='c3shop', state='absent')
+    assert result['changed'] is True and result['database_user_id'] == 6 and set(api.database_users) == set((7,))
+    assert run(monkeypatch, web_domain, name='app.example.com', state='absent')['changed'] is True
+    assert api.sites == {} and api.databases[5] == dict(databases[5], database_ro_user_id='0') and not WARNINGS
+
+    for module in (web_database, web_database_user):
+        assert run(monkeypatch, module, name='c3shop', state='absent')['changed'] is False
+
+
+def test_database_and_user_are_found_by_their_exact_name(monkeypatch, api):
+    api.databases = {4: dict(database_id='4', database_name='c3shop', parent_domain_id='51', database_user_id='6', database_ro_user_id='0'),
+                     5: dict(database_id='5', database_name='c3shop2', parent_domain_id='51', database_user_id='6', database_ro_user_id='0')}
+    api.database_users = {6: dict(database_user_id='6', database_user='c3shop'), 7: dict(database_user_id='7', database_user='c3shop')}
+    for name in ('c3shop%', 'C3SHOP', 'c3sho_', '%'):
+        for module in (web_database, web_database_user):
+            assert run(monkeypatch, module, name=name, state='absent')['changed'] is False
+    with pytest.raises(Fail, match='ISPConfig has 2 database users named c3shop.$'):
+        run(monkeypatch, web_database_user, name='c3shop', state='absent')
+    api.databases[5]['database_name'] = 'c3shop'
+    with pytest.raises(Fail, match='ISPConfig has 2 databases named c3shop.$'):
+        run(monkeypatch, web_database, name='c3shop', state='absent')
+    assert len(api.databases) == 2 and len(api.database_users) == 2
+
+
+def test_answer_that_is_no_list_is_not_read_as_nothing_there(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    monkeypatch.setattr(api, 'sites_database_get', lambda primary_id: False)
+    for check in (True, False):
+        with pytest.raises(Fail, match='sites_database_get: ISPConfig answered with no list of records.$'):
+            run(monkeypatch, web_domain, check=check, name='app.example.com', state='absent')
+    assert api.sites == {51: SITE}
+
+
 ALIAS = dict(name='Example.org.', website='app.example.com')
 
 
@@ -590,3 +875,111 @@ def test_alias_needs_its_website(monkeypatch, api):
         with pytest.raises(Fail, match='ISPConfig has 0 websites named app.example.com'):
             run(monkeypatch, web_aliasdomain, check=check, **ALIAS)
     assert api.sites == {}
+
+
+def test_site_create_sets_what_ispconfig_stored_differently(monkeypatch, api):
+    add = api.sites_web_domain_add
+
+    def add_like_the_server(client_id, params, readonly=None):
+        new = add(client_id, params)
+        # ISPConfig puts the override of its server configuration and the folders of the website into a new record.
+        api.sites[new].update(allow_override='All', php_open_basedir='/var/www/clients/client%d/web%d' % (client_id, new))
+        return new
+
+    monkeypatch.setattr(api, 'sites_web_domain_add', add_like_the_server)
+    wanted = dict(name='new.example.com', client_id=3, allow_override='None', log_retention=10)
+    result = run(monkeypatch, web_domain, **wanted)
+    site = api.sites[result['domain_id']]
+    assert result['changed'] is True and api.calls.count('sites_web_domain_update') == 1
+    sent = [body for method, body in api.requests if method == 'sites_web_domain_update'][0]
+    assert sent['client_id'] == 0 and sent['params'] == dict(
+        allow_override='None', log_retention='10', pm_max_children='10', pm_start_servers='2', pm_min_spare_servers='1',
+        pm_max_spare_servers='5')
+    assert (site['allow_override'], site['log_retention'], site['sys_groupid']) == ('None', '10', 'group of client 3')
+    assert site['php_open_basedir'] == '/var/www/clients/client3/web%d' % result['domain_id']
+    assert run(monkeypatch, web_domain, **wanted)['changed'] is False and api.calls.count('sites_web_domain_update') == 1
+
+    # An answer without an ID does not count as a stored website.
+    for answer in (False, 0, None, True):
+        monkeypatch.setattr(api, 'sites_web_domain_add', lambda client_id, params, readonly=None, answer=answer: answer)
+        with pytest.raises(Fail, match='sites_web_domain_add: ISPConfig answered %s and no ID' % answer) as failure:
+            run(monkeypatch, web_domain, name='other.example.com', client_id=3)
+        assert failure.value.result['changed'] is False and 'domain_id' not in failure.value.result
+
+
+def test_site_absent_without_a_wait_only_orders_the_backups(monkeypatch, api):
+    api.sites[51], api.backups, api.server_run_after = dict(SITE), {7: backup(7, 51), 8: backup(8, 51)}, 1000
+    with pytest.raises(Fail, match='2 of 2 backups of website app.example.com are still there after 0 seconds') as failure:
+        run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True, wait_timeout=0)
+    assert failure.value.result['changed'] is True and api.pending == set((7, 8))
+    assert api.sites == {51: SITE} and 'sites_web_domain_delete' not in api.calls
+
+    # ISPConfig has deleted them in its server run: the next run has nothing to order and deletes the website.
+    api.backups, api.pending = {}, set()
+    del api.calls[:]
+    assert run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True, wait_timeout=0)['changed'] is True
+    assert api.sites == {} and 'sites_web_domain_backup' not in api.calls
+
+
+def test_site_absent_stops_when_something_comes_during_the_wait(monkeypatch, api):
+    monkeypatch.setattr(web_domain.time, 'sleep', lambda seconds: None)
+    order = api.sites_web_domain_backup
+
+    def order_while_a_backup_is_made(primary_id, action_type):
+        api.backups[9] = backup(9, 51)
+        return order(primary_id, action_type)
+
+    def order_while_a_database_is_made(primary_id, action_type):
+        api.databases[4] = dict(database_id='4', database_name='c3shop', parent_domain_id='51', database_user_id='6',
+                                database_ro_user_id='0')
+        return order(primary_id, action_type)
+
+    for during, message in ((order_while_a_backup_is_made, 'got the new backups 9 while the others were deleted'),
+                            (order_while_a_database_is_made, 'still has the databases c3shop, delete them first.$'),
+                            (lambda primary_id, action_type: False, 'did not take the order to delete backup 7 of website')):
+        api.sites[51], api.backups, api.databases, api.pending, api.reads = dict(SITE), {7: backup(7, 51)}, {}, set(), 0
+        monkeypatch.setattr(api, 'sites_web_domain_backup', during)
+        with pytest.raises(Fail, match=message):
+            run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True)
+        assert api.sites == {51: SITE} and 'sites_web_domain_delete' not in api.calls
+
+
+def test_record_that_is_not_complete_is_not_read_as_nothing_there(monkeypatch, api):
+    api.sites[51], api.backups = dict(SITE), {7: backup(7, 51)}
+    api.database_users = {6: dict(database_user_id='6', database_user='c3shop')}
+    for broken in ([None], ['c3shop'], [dict(database_id='4', database_name='c3shop')], [dict(parent_domain_id='51')]):
+        monkeypatch.setattr(api, 'sites_database_get', lambda primary_id, broken=broken: broken)
+        for check in (True, False):
+            with pytest.raises(Fail, match='sites_database_get: ISPConfig answered with a record that lacks one of the fields'):
+                run(monkeypatch, web_domain, check=check, name='app.example.com', state='absent', delete_backups=True)
+            with pytest.raises(Fail, match='sites_database_get: ISPConfig answered with a record that lacks one of the fields'):
+                run(monkeypatch, web_database_user, check=check, name='c3shop', state='absent')
+    monkeypatch.setattr(api, 'sites_database_get', lambda primary_id: [])
+    monkeypatch.setattr(api, 'sites_web_domain_backup_list', lambda site_id=None: [dict(parent_domain_id='51')])
+    with pytest.raises(Fail, match='sites_web_domain_backup_list: ISPConfig answered with a record that lacks one of the fields'):
+        run(monkeypatch, web_domain, name='app.example.com', state='absent', delete_backups=True)
+
+    # The same for the website itself: an answer that is no list of websites is not "no such website".
+    for answer, message in ((False, 'no list of records'), ({}, 'no list of records'), ([False], 'lacks one of the fields type, domain'),
+                            ([dict(domain='app.example.com', domain_id='51')], 'lacks one of the fields type, domain'),
+                            ([dict(type='vhost', domain_id='51')], 'lacks one of the fields type, domain')):
+        monkeypatch.setattr(api, 'sites_web_domain_get', lambda primary_id, answer=answer: answer)
+        for state in ('absent', 'present'):
+            with pytest.raises(Fail, match='sites_web_domain_get: ISPConfig answered with .*%s' % message):
+                run(monkeypatch, web_domain, name='app.example.com', state=state, client_id=1)
+    assert api.sites == {51: SITE} and api.database_users and not api.pending
+    assert not set(api.calls) & set(('sites_web_domain_delete', 'sites_web_domain_add', 'sites_database_user_delete'))
+
+
+def test_deletion_that_ispconfig_does_not_confirm_is_an_error(monkeypatch, api):
+    api.sites[51] = dict(SITE)
+    api.databases = {4: dict(database_id='4', database_name='c3shop', parent_domain_id='510', database_user_id='7',
+                             database_ro_user_id='0')}
+    api.database_users = {6: dict(database_user_id='6', database_user='c3old')}
+    for method, module, name in (('sites_database_delete', web_database, 'c3shop'),
+                                 ('sites_database_user_delete', web_database_user, 'c3old'),
+                                 ('sites_web_domain_delete', web_domain, 'app.example.com')):
+        for answer in (0, False, True, None, 'no'):
+            monkeypatch.setattr(api, method, lambda primary_id, answer=answer: answer)
+            with pytest.raises(Fail, match='%s: ISPConfig answered %s for ID \\d+, so nothing counts as deleted.$' % (method, answer)):
+                run(monkeypatch, module, name=name, state='absent')

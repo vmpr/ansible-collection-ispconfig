@@ -7,8 +7,10 @@ Ansible modules that manage [ISPConfig](https://www.ispconfig.org/) objects thro
 |---|---|
 | `vmpr.ispconfig.dns_zone` | Creates, changes or deletes a primary DNS zone |
 | `vmpr.ispconfig.dns_record` | Makes the `A` or `NS` records of one name match a list of values |
-| `vmpr.ispconfig.web_domain` | Changes the settings of an existing website: every field of the website form |
+| `vmpr.ispconfig.web_domain` | Creates, changes or deletes a website: every field of the website form |
 | `vmpr.ispconfig.web_aliasdomain` | Creates, changes or deletes an alias domain of a website |
+| `vmpr.ispconfig.web_database` | Deletes a database of a website |
+| `vmpr.ispconfig.web_database_user` | Deletes a database user |
 
 All modules support check mode and diff mode. Written against ISPConfig 3.3. Needs ansible-core 2.15 or newer and
 no extra Python libraries.
@@ -17,7 +19,8 @@ no extra Python libraries.
 
 1. Allow the remote API: `remote_api_allowed=yes` in `/usr/local/ispconfig/security/security_settings.ini`.
 2. Add a remote user under System > Remote Users with the functions of what you manage: the DNS zone functions and
-   those of the record types, the web domain functions for websites, the alias domain functions for alias domains.
+   those of the record types, the web domain functions for websites, the alias domain functions for alias domains,
+   the database and database user functions for those.
    Limit it to the addresses your Ansible runs come from.
 
 ## Example
@@ -58,7 +61,12 @@ no extra Python libraries.
 - ISPConfig signs new zones by default (DNSSEC). `dns_zone` only does that with `dnssec: true`.
 - `dns_record` owns all records of the given name and type: values that are not listed are deleted.
 - Give internationalised domain names in their ASCII form (punycode, `xn--...`).
-- `web_domain` changes websites that exist, it does not create or delete them. A setting that is not given stays.
+- `web_domain` only creates a website when `client_id` is given, so a mistyped name is an error and not a new
+  website. A setting that is not given stays, on a new website it gets the default of the website form.
+- `web_domain` with `state: absent` deletes a website with its folder and all files. ISPConfig keeps the databases
+  of a deleted website, so the module refuses while the website has any: delete the database, then its user, then the
+  website. `delete_backups: true` deletes the backups ISPConfig made, which it can only do while the website exists.
+- `web_database` and `web_database_user` only delete for now.
 - `web_domain` has one option per field of the tabs Domain, Redirect, SSL, Statistics, Backup and Options. Not offered:
   the domain itself, the server, the client and the directive snippet.
 - A change of the auto subdomain or a new alias domain makes ISPConfig get a new Let's Encrypt certificate. When

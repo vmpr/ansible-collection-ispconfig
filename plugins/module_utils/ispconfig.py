@@ -43,6 +43,14 @@ def text(value):
     return '\n'.join(line.rstrip() for line in lines).strip()
 
 
+def number(answer):
+    """The number ISPConfig answered with (an ID, a count of records), 0 when the answer is none."""
+    try:
+        return 0 if isinstance(answer, bool) else int(answer)
+    except (TypeError, ValueError):
+        return 0
+
+
 class ISPConfigClient:
     """Session on the ISPConfig remote JSON API (remote/json.php)."""
 
@@ -95,15 +103,38 @@ class ISPConfigClient:
                 return zone
         return None
 
-    def find_website(self, name):
-        """Return the website record (dict) of this domain, there must be exactly one."""
+    def find_website(self, name, required=True):
+        """Return the website record (dict) of this domain. More than one is an error, none only when required."""
         domain = name.lower().rstrip('.')
         # A "%" in the filter makes ISPConfig match by pattern, so a row only counts with exactly this domain.
-        sites = [site for site in self.call('sites_web_domain_get', primary_id=dict(domain=domain, type='vhost')) or []
-                 if isinstance(site, dict) and (site.get('domain') or '').lower() == domain]
-        if len(sites) != 1:
+        sites = [site for site in self.rows('sites_web_domain_get', dict(type='vhost'), ('domain',),
+                                            primary_id=dict(domain=domain, type='vhost'))
+                 if to_text(site['domain']).lower() == domain]
+        if len(sites) > 1 or (required and not sites):
             raise ISPConfigError('ISPConfig has %d websites named %s, this module needs exactly one.' % (len(sites), domain))
-        return sites[0]
+        return sites[0] if sites else None
+
+    def rows(self, method, where, fields=(), **params):
+        """Return the records a function lists, only those with exactly the values of where. Without params the
+        function gets where as its filter. Every record has to have the fields of where and those named in fields."""
+        answer = self.call(method, **(params or dict(primary_id=where)))
+        # Without these checks an answer that is no list of complete records would read as "there are none", and a
+        # deletion that waits for that would go ahead.
+        if not isinstance(answer, list):
+            raise ISPConfigError('%s: ISPConfig answered with no list of records.' % method)
+        for row in answer:
+            if not isinstance(row, dict) or any(row.get(key) is None for key in tuple(where) + tuple(fields)):
+                raise ISPConfigError('%s: ISPConfig answered with a record that lacks one of the fields %s.'
+                                     % (method, ', '.join(tuple(where) + tuple(fields))))
+        # A "%" in a filter makes ISPConfig match by pattern, and it compares without case.
+        return [row for row in answer if all(to_text(row[key]) == to_text(value) for key, value in where.items())]
+
+    def delete(self, method, primary_id):
+        """Delete the record with this ID. ISPConfig answers with the number of records it deleted."""
+        answer = self.call(method, primary_id=primary_id)
+        if number(answer) < 1:
+            raise ISPConfigError('%s: ISPConfig answered %s for ID %s, so nothing counts as deleted.'
+                                 % (method, to_native(answer), primary_id))
 
     def logout(self):
         if self.session_id is None:

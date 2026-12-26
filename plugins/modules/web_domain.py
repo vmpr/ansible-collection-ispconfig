@@ -10,15 +10,17 @@ __metaclass__ = type
 DOCUMENTATION = r'''
 ---
 module: web_domain
-short_description: Manage the settings of a website in ISPConfig
+short_description: Manage a website in ISPConfig
 version_added: 0.2.0
 description:
-  - Changes settings of an existing website (Sites > Websites) through the ISPConfig remote JSON API.
+  - Creates, changes or deletes a website (Sites > Websites) through the ISPConfig remote JSON API.
   - Every setting of the tabs Domain, Redirect, SSL, Statistics, Backup and Options of the website form has an option
     of the same name as its field in ISPConfig.
-  - A setting that is not given keeps the value stored in ISPConfig.
-  - The module does not create, delete or rename websites, and it does not move a website to another server or client
-    or choose a directive snippet.
+  - A setting that is not given keeps the value stored in ISPConfig, on a new website it gets the default named in
+    the notes.
+  - A website is only created when O(client_id) is given, so a mistyped name is an error and not a new website.
+  - The module does not rename websites, and it does not move a website to another server or client or choose a
+    directive snippet.
 author:
   - vmpr (@vmpr)
 extends_documentation_fragment:
@@ -37,6 +39,48 @@ options:
     type: str
     required: true
     aliases: [domain]
+  state:
+    description:
+      - V(present) creates the website when O(client_id) is given and makes it match the options, V(absent) deletes it.
+      - With the website ISPConfig deletes its folder with all files, its Linux user, its logs, its subdomains and
+        alias domains, its FTP, shell and WebDAV users, its cron jobs and its protected folders.
+      - ISPConfig does not delete the databases of a website. The module refuses to delete a website that still has
+        databases, delete those first with M(vmpr.ispconfig.web_database).
+    type: str
+    choices: [present, absent]
+    default: present
+    version_added: 0.4.0
+  client_id:
+    description:
+      - ID of the ISPConfig client that owns a new website, V(0) is the administrator.
+      - Only used when the website is created. An existing website keeps its owner.
+      - Without it a website that does not exist is an error.
+    type: int
+    version_added: 0.4.0
+  server_id:
+    description:
+      - ID of the ISPConfig server that serves a new website. An existing website is never moved.
+    type: int
+    default: 1
+    version_added: 0.4.0
+  delete_backups:
+    description:
+      - Whether O(state=absent) first deletes the backups ISPConfig made of the website and its databases.
+      - ISPConfig can only delete these backups while the website exists. The module refuses to delete a website that
+        has backups when this is off.
+      - The module orders the deletion, waits until ISPConfig has done it and only then deletes the website.
+    type: bool
+    default: false
+    version_added: 0.4.0
+  wait_timeout:
+    description:
+      - Seconds to wait for ISPConfig to delete the backups. When they are not gone by then the task fails and the
+        website stays, a later run carries on.
+      - With V(0) the task only orders the deletion of the backups and fails without waiting. A later run deletes the
+        website once ISPConfig has deleted them.
+    type: int
+    default: 180
+    version_added: 0.4.0
   ip_address:
     description:
       - IPv4 address of the website, V(*) for every address of the server.
@@ -408,7 +452,23 @@ options:
     type: bool
     version_added: 0.3.0
 notes:
-  - The remote user needs the functions C(sites_web_domain_get) and C(sites_web_domain_update).
+  - The remote user needs the functions C(sites_web_domain_get) and C(sites_web_domain_update), to create a website
+    C(sites_web_domain_add), and to delete one C(sites_web_domain_delete), C(sites_web_domain_backup) and
+    C(sites_database_get).
+  - A new website gets the default of the website form for every setting that is not given, with these exceptions.
+    O(ip_address) is V(*), the ports are V(80) and V(443), O(backup_interval) is V(none) with V(1) copy,
+    O(proxy_protocol) is off and O(php) is V(no). O(added_date) is the day of the run and O(added_by) the remote user.
+  - ISPConfig refuses a PHP mode that its system configuration does not allow (System > Interface Config > Sites).
+    Check mode does not ask ISPConfig, so it can not tell.
+  - A new website with O(ssl=true) and O(ssl_letsencrypt=true) is stored without both first and gets them with an
+    update right after, like in the panel. ISPConfig can only request a certificate for a website that exists.
+  - ISPConfig stores its own values for O(system_user), O(system_group), O(allow_override) and O(php_open_basedir)
+    in a new website. Where one of them is given and differs, the same update sets it.
+  - ISPConfig creates and deletes the folder, the Linux user and the vhost of a website a little later (usually within
+    a minute) and does not report back when that fails.
+  - A deleted website can not be brought back, ISPConfig removes its folder with all files.
+  - In check mode nothing is deleted, so a website whose databases an earlier task would delete still has them. The
+    module then reports the change with a warning instead of failing.
   - In a text, line endings, white space at the end of a line and white space around the text do not count as a
     difference.
   - The secret settings O(ssl_key), O(stats_password) and O(backup_password) are left out of the diff. They are sent and
@@ -430,6 +490,26 @@ EXAMPLES = r'''
       ProxyPass / http://192.0.2.10:3000/
       ProxyPassReverse / http://192.0.2.10:3000/
 
+- name: New website of client 3, created when it does not exist
+  vmpr.ispconfig.web_domain:
+    api_url: https://panel.example.com:8080/remote/json.php
+    api_username: ansible
+    api_password: "{{ ispconfig_remote_password }}"
+    name: shop.example.com
+    client_id: 3
+    php: php-fpm
+    ssl: true
+    ssl_letsencrypt: true
+
+- name: Website that is no longer used, with the backups ISPConfig made of it
+  vmpr.ispconfig.web_domain:
+    api_url: https://panel.example.com:8080/remote/json.php
+    api_username: ansible
+    api_password: "{{ ispconfig_remote_password }}"
+    name: old.example.com
+    state: absent
+    delete_backups: true
+
 - name: Website that also answers for www and sends it to the plain domain
   vmpr.ispconfig.web_domain:
     api_url: https://panel.example.com:8080/remote/json.php
@@ -445,19 +525,21 @@ EXAMPLES = r'''
 
 RETURN = r'''
 domain_id:
-  description: ID of the website in ISPConfig.
-  returned: success
+  description: ID of the website in ISPConfig. After a deletion the ID it had.
+  returned: when the website exists or was deleted
   type: int
 '''
+
+import time
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.common.text.converters import to_native, to_text
 
 from ansible_collections.vmpr.ispconfig.plugins.module_utils.ispconfig import (
-    ISPConfigClient, ISPConfigError, argument_spec, text)
+    ISPConfigClient, ISPConfigError, argument_spec, number, text)
 
 YES_NO = ('y', 'n')
-# The fields of the website form (web_vhost_domain.tform.php) that belong to a website that exists, by tab. Each is an
+# The fields of the website form (web_vhost_domain.tform.php) that are settings of a website, by tab. Each is an
 # option of the same name. A tuple is a checkbox with the values stored for on and off, a list holds the choices.
 SETTINGS = dict(
     # Domain
@@ -496,6 +578,37 @@ SETTINGS = dict(
 SECRETS = ('ssl_key', 'stats_password', 'backup_password')
 # ISPConfig puts its own defaults in place of these fields when an update does not send them.
 RESET_WHEN_NOT_SENT = ('log_retention', 'pm_max_children', 'pm_start_servers', 'pm_min_spare_servers', 'pm_max_spare_servers')
+# What a new website gets for a setting that is not given. The API fills in nothing by itself, so every setting is
+# sent. It is the default of the website form, and where the API refuses that one as no valid choice (address, ports,
+# backup) the default of the database column. proxy_protocol is off, as the panel stores it for a new website. PHP is
+# off: the default of the form is refused by a server that does not allow that mode, and check mode can not see that.
+CREATE_DEFAULTS = dict(
+    # Domain
+    ip_address='*', ipv6_address='', hd_quota=-1, traffic_quota=-1, cgi=False, ssi=False, suexec=True, errordocs=False,
+    subdomain='www', ssl=False, ssl_letsencrypt=False, php='no', server_php_id=0, perl=False, ruby=False,
+    python=False, enable_pagespeed=False, active=True, web_folder='',
+    # Redirect
+    redirect_type='', redirect_path='', seo_redirect='', rewrite_rules='', rewrite_to_https=False,
+    # SSL
+    ssl_state='', ssl_locality='', ssl_organisation='', ssl_organisation_unit='', ssl_domain='', ssl_request='',
+    ssl_cert='', ssl_bundle='', ssl_action='',
+    # Statistics
+    stats_type='awstats',
+    # Backup
+    backup_interval='none', backup_copies=1, backup_excludes='', backup_format_web='default', backup_format_db='gzip',
+    backup_encrypt=False,
+    # Options
+    allow_override='All', php_fpm_use_socket=True, php_fpm_chroot=False, pm='ondemand', pm_max_children=10,
+    pm_start_servers=2, pm_min_spare_servers=1, pm_max_spare_servers=5, pm_process_idle_timeout=10, pm_max_requests=0,
+    custom_php_ini='', apache_directives='', nginx_directives='', proxy_directives='', http_port=80, https_port=443,
+    log_retention=30, proxy_protocol=False, jailkit_chroot_app_sections='', jailkit_chroot_app_programs='',
+    delete_unused_jailkit=False, disable_symlinknotowner=False,
+)
+# Settings a new website is stored without when they are not given: no secret is made up, ISPConfig derives the Linux
+# user, the group and open_basedir, an empty country is no choice of the form, and the module fills in day and name.
+NO_CREATE_DEFAULT = SECRETS + ('ssl_country', 'system_user', 'system_group', 'php_open_basedir', 'added_date', 'added_by')
+# Seconds between two looks whether ISPConfig has deleted the backups.
+POLL = 5
 
 
 def option(name, kind):
@@ -518,37 +631,168 @@ def stored(name, kind, value):
     return plain(name, value)
 
 
+def shown(values):
+    return dict((key, value) for key, value in values.items() if key not in SECRETS)
+
+
+def update(module, client, site, result):
+    p = module.params
+    if p['apache_directives'] is not None and int(site.get('directive_snippets_id') or 0):
+        raise ISPConfigError('Website %s uses a directive snippet, ISPConfig would not write its own Apache directives.'
+                             % site['domain'])
+
+    after = dict((key, stored(key, kind, p[key])) for key, kind in SETTINGS.items() if p[key] is not None)
+    # The API does not hand out the statistics password, so a given one always counts as a change.
+    before = dict((key, plain(key, site[key])) for key in after if key in site)
+    result['changed'] = before != after
+    result['diff'] = dict(before=shown(before), after=shown(after))
+
+    if result['changed'] and not module.check_mode:
+        params = dict((key, site[key]) for key in RESET_WHEN_NOT_SENT)
+        params.update(after)
+        # An update made for a client would hand the website to that client, so it is always made as administrator.
+        client.call('sites_web_domain_update', client_id=0, primary_id=site['domain_id'], params=params)
+        result['written'] = True
+
+
+def create(module, client, domain, result):
+    p = module.params
+    if p['client_id'] is None:
+        raise ISPConfigError('ISPConfig has no website named %s. It is only created when client_id is given.' % domain)
+
+    params = dict((key, stored(key, SETTINGS[key], value)) for key, value in CREATE_DEFAULTS.items())
+    params.update((key, stored(key, kind, p[key])) for key, kind in SETTINGS.items() if p[key] is not None)
+    params.setdefault('added_date', time.strftime('%Y-%m-%d'))
+    params.setdefault('added_by', p['api_username'])
+    # The API takes these as given: without a type the record would be no website.
+    params.update(domain=domain, type='vhost', parent_domain_id='0', vhost_type='name', server_id=text(p['server_id']))
+    result['changed'] = True
+    result['diff'] = dict(before={}, after=shown(params))
+    if module.check_mode:
+        return
+
+    given = dict((key, params[key]) for key, kind in SETTINGS.items() if p[key] is not None and key not in SECRETS)
+    if params['ssl'] == 'y' and params['ssl_letsencrypt'] == 'y':
+        # ISPConfig can only request a certificate for a website that exists, so the website is stored without.
+        params = dict(params, ssl='n', ssl_letsencrypt='n')
+    answer = client.call('sites_web_domain_add', client_id=p['client_id'], params=params)
+    if number(answer) < 1:
+        raise ISPConfigError('sites_web_domain_add: ISPConfig answered %s and no ID, look whether website %s is stored.'
+                             % (to_native(answer), domain))
+    result['domain_id'] = number(answer)
+    result['written'] = True
+    # ISPConfig puts its own values into some settings of a new website (allow_override, open_basedir, Linux user and
+    # group), and both certificate switches were held back. What is given and stored differently follows with an
+    # update, with the fields that an update would reset when they are not sent.
+    site = client.find_website(domain)
+    later = dict((key, value) for key, value in given.items() if key in site and plain(key, site[key]) != value)
+    if later:
+        params = dict((key, site[key]) for key in RESET_WHEN_NOT_SENT)
+        params.update(later)
+        # An update made for a client would hand the website to that client, so it is always made as administrator.
+        client.call('sites_web_domain_update', client_id=0, primary_id=result['domain_id'], params=params)
+
+
+def backups_of(client, site):
+    return client.rows('sites_web_domain_backup_list', dict(parent_domain_id=site['domain_id']), ('backup_id',),
+                       site_id=site['domain_id'])
+
+
+def databases_of(client, site):
+    return sorted(to_native(row['database_name']) for row in
+                  client.rows('sites_database_get', dict(parent_domain_id=site['domain_id']), ('database_name',)))
+
+
+def delete(module, client, site, result):
+    p = module.params
+    databases = databases_of(client, site)
+    backups = backups_of(client, site)
+    result['changed'] = True
+    result['diff'] = dict(before=dict(domain=site['domain'], backups=len(backups)), after={})
+    if backups and not p['delete_backups']:
+        raise ISPConfigError('Website %s has %d backups in ISPConfig, which can only delete them while the website exists. '
+                             'Set delete_backups to delete them with it.' % (site['domain'], len(backups)))
+    if databases:
+        # ISPConfig would leave the databases without a website and take rights from their users.
+        message = ('Website %s still has the databases %s, delete them first.' % (site['domain'], ', '.join(databases)))
+        if not module.check_mode:
+            raise ISPConfigError(message)
+        module.warn(message + ' Nothing is deleted in check mode, a real run only deletes the website once they are gone.')
+    if module.check_mode:
+        return
+
+    end = time.time() + p['wait_timeout']
+    ordered = set(to_text(backup['backup_id']) for backup in backups)
+    for backup in backups:
+        try:
+            taken = client.call('sites_web_domain_backup', primary_id=backup['backup_id'], action_type='backup_delete')
+        except ISPConfigError as exc:
+            # An earlier run has ordered this deletion and ISPConfig has not done it yet.
+            if 'already a pending backup_delete' not in to_native(exc):
+                raise
+            continue
+        if taken is not True:
+            raise ISPConfigError('sites_web_domain_backup: ISPConfig did not take the order to delete backup %s of website '
+                                 '%s, so the website is not deleted.' % (backup['backup_id'], site['domain']))
+        result['written'] = True
+    left = len(backups)
+    while left:
+        there = set(to_text(backup['backup_id']) for backup in backups_of(client, site))
+        left = len(there)
+        if there - ordered:
+            raise ISPConfigError('Website %s got the new backups %s while the others were deleted, so the website is not '
+                                 'deleted. A later run of this task carries on.'
+                                 % (site['domain'], ', '.join(sorted(there - ordered))))
+        if left and time.time() >= end:
+            raise ISPConfigError('%d of %d backups of website %s are still there after %d seconds, so the website is not '
+                                 'deleted. ISPConfig deletes them in a server run, a later run of this task carries on.'
+                                 % (left, len(backups), site['domain'], p['wait_timeout']))
+        if left:
+            time.sleep(POLL)
+    if backups:
+        # The wait took its time: a database that came to the website meanwhile would lose it.
+        databases = databases_of(client, site)
+        if databases:
+            raise ISPConfigError('Website %s still has the databases %s, delete them first.' % (site['domain'], ', '.join(databases)))
+    client.delete('sites_web_domain_delete', site['domain_id'])
+    result['written'] = True
+
+
 def main():
     spec = argument_spec()
-    spec.update(name=dict(type='str', required=True, aliases=['domain']))
+    spec.update(
+        name=dict(type='str', required=True, aliases=['domain']),
+        state=dict(type='str', choices=['present', 'absent'], default='present'),
+        client_id=dict(type='int'),
+        server_id=dict(type='int', default=1),
+        delete_backups=dict(type='bool', default=False),
+        wait_timeout=dict(type='int', default=180),
+    )
     spec.update((name, option(name, kind)) for name, kind in SETTINGS.items())
     module = AnsibleModule(spec, supports_check_mode=True)
     p = module.params
     client = ISPConfigClient(p)
     result = dict(changed=False)
     try:
-        site = client.find_website(p['name'])
-        result['domain_id'] = int(site['domain_id'])
-        if p['apache_directives'] is not None and int(site.get('directive_snippets_id') or 0):
-            raise ISPConfigError('Website %s uses a directive snippet, ISPConfig would not write its own Apache directives.'
-                                 % site['domain'])
-
-        after = dict((key, stored(key, kind, p[key])) for key, kind in SETTINGS.items() if p[key] is not None)
-        # The API does not hand out the statistics password, so a given one always counts as a change.
-        before = dict((key, plain(key, site[key])) for key in after if key in site)
-        result['changed'] = before != after
-        result['diff'] = dict((side, dict((key, value) for key, value in values.items() if key not in SECRETS))
-                              for side, values in (('before', before), ('after', after)))
-
-        if result['changed'] and not module.check_mode:
-            params = dict((key, site[key]) for key in RESET_WHEN_NOT_SENT)
-            params.update(after)
-            # An update made for a client would hand the website to that client, so it is always made as administrator.
-            client.call('sites_web_domain_update', client_id=0, primary_id=site['domain_id'], params=params)
+        site = client.find_website(p['name'], required=False)
+        if site:
+            result['domain_id'] = int(site['domain_id'])
+        if p['state'] == 'absent':
+            if site:
+                delete(module, client, site, result)
+        elif site:
+            update(module, client, site, result)
+        else:
+            create(module, client, p['name'].lower().rstrip('.'), result)
     except ISPConfigError as exc:
-        module.fail_json(msg=to_native(exc))
+        # What the API has stored or ordered stays, also when a call after it fails.
+        failure = dict(msg=to_native(exc), changed=result.get('written', False))
+        if 'domain_id' in result:
+            failure['domain_id'] = result['domain_id']
+        module.fail_json(**failure)
     finally:
         client.logout()
+    result.pop('written', None)
     module.exit_json(**result)
 
 

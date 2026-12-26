@@ -6,3 +6,5 @@ action_groups:
     - dns_record
     - web_domain
     - web_aliasdomain
+    - web_database
+    - web_database_user
